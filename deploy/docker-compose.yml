@@ -1,0 +1,133 @@
+# Local development stack.
+#   Database + cache only (run the server from your IDE or ./mvnw):
+#     docker compose -f deploy/docker-compose.yml up -d
+#   AgentPass itself in containers, with the admin console (settings: deploy/.env, see .env.example):
+#     docker compose -f deploy/docker-compose.yml --profile app up -d --build
+#   The MediBot demo on top of that: docker-compose.demo.yml
+#   Monitoring (Prometheus, Grafana, Tempo), see README "Monitoring":
+#     docker compose -f deploy/docker-compose.yml --profile monitoring up -d
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: agentpass
+      POSTGRES_PASSWORD: agentpass
+      POSTGRES_DB: agentpass
+    # This computer only: the password above is in a public file.
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentpass -d agentpass"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7
+    ports: ["127.0.0.1:6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  server:
+    profiles: [app]
+    build: ../server
+    restart: unless-stopped
+    environment:
+      # The same port inside and outside, so http://localhost:<port> means AgentPass in both places.
+      PORT: ${AGENTPASS_PORT:-8080}
+      DB_URL: jdbc:postgresql://postgres:5432/agentpass
+      DB_USERNAME: agentpass
+      DB_PASSWORD: agentpass
+      REDIS_HOST: redis
+      AGENTPASS_ISSUER: http://localhost:${AGENTPASS_PORT:-8080}
+      AGENTPASS_WEBAUTHN_ORIGINS: http://localhost:${AGENTPASS_PORT:-8080}
+      AGENTPASS_CONSOLE_URL: http://localhost:${CONSOLE_PORT:-5173}/console
+      # From your shell or a .env file next to this file (openssl rand -base64 32). Without it the server stops
+      # at startup. Not ":?" here: that would break every compose command, even for postgres and redis only.
+      AGENTPASS_MASTER_KEY: ${AGENTPASS_MASTER_KEY:-}
+    ports: ["127.0.0.1:${AGENTPASS_PORT:-8080}:${AGENTPASS_PORT:-8080}"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:9091/actuator/health/readiness"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+
+  # The admin console: http://localhost:5173/console
+  console:
+    profiles: [app]
+    build: ../console
+    restart: unless-stopped
+    environment:
+      AGENTPASS_UPSTREAM: http://server:${AGENTPASS_PORT:-8080}
+      AGENTPASS_PUBLIC_URL: http://localhost:${AGENTPASS_PORT:-8080}
+    ports: ["127.0.0.1:${CONSOLE_PORT:-5173}:8080"]
+    depends_on:
+      server: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # Monitoring (Day 54), only with --profile monitoring. Every port is bound to this computer only (127.0.0.1).
+  #   Prometheus  http://localhost:9090  reads AgentPass's /actuator/prometheus on its management port every 5 s
+  #   Grafana     http://localhost:3002  dashboard "AgentPass" (3001 is the MediBot agent)
+  #   Tempo       :4318 (OTLP/HTTP) and :4317 (gRPC) receive traces from the OpenTelemetry Java agent
+  prometheus:
+    profiles: [monitoring]
+    image: prom/prometheus:v3.16.0
+    # Prometheus does not read environment variables in its config, so the target is filled in before it starts.
+    # AGENTPASS_METRICS_TARGET: host.docker.internal:9091 (AgentPass on this computer, the default) or server:9091
+    # (the "app" profile above).
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        sed "s|__AGENTPASS_METRICS_TARGET__|$${AGENTPASS_METRICS_TARGET}|" /etc/prometheus/prometheus.tmpl.yml
+        > /tmp/prometheus.yml
+        && exec /bin/prometheus --config.file=/tmp/prometheus.yml --storage.tsdb.path=/prometheus
+        --storage.tsdb.retention.time=7d
+    environment:
+      AGENTPASS_METRICS_TARGET: ${AGENTPASS_METRICS_TARGET:-host.docker.internal:9091}
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.tmpl.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports: ["127.0.0.1:9090:9090"]
+
+  tempo:
+    profiles: [monitoring]
+    image: grafana/tempo:3.1.1
+    command: ["-target=all", "-config.file=/etc/tempo.yml"]
+    volumes:
+      - ./tempo/tempo.yml:/etc/tempo.yml:ro
+      - tempo-data:/var/tempo
+    ports: ["127.0.0.1:3200:3200", "127.0.0.1:4317:4317", "127.0.0.1:4318:4318"]
+
+  grafana:
+    profiles: [monitoring]
+    image: grafana/grafana:13.3.2
+    environment:
+      # Local only. Anyone on this computer may look (Viewer) without logging in; changes need the admin login.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/agentpass.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboard.json:/var/lib/grafana/dashboards/agentpass.json:ro
+    ports: ["127.0.0.1:3002:3000"]
+    depends_on: [prometheus, tempo]
+
+volumes:
+  pgdata:
+  prometheus-data:
+  tempo-data:

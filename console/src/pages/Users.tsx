@@ -1,0 +1,212 @@
+import { useState } from 'react'
+import { messageOf } from '../api/client.ts'
+import {
+  deleteUser,
+  disableUser,
+  enableUser,
+  PAGE_SIZE,
+  resetTotp,
+  searchUsers,
+  type UserView,
+} from '../api/users.ts'
+import { Alert, type AlertMessage } from '../components/Alert.tsx'
+import { ConfirmDeleteDialog } from '../components/ConfirmDeleteDialog.tsx'
+import { EmailSearch } from '../components/EmailSearch.tsx'
+import { Pager } from '../components/Pager.tsx'
+import { useLatest } from '../lib/useLatest.ts'
+import { useListParams } from '../lib/useListParams.ts'
+
+type Action = 'disable' | 'enable' | 'reset'
+
+const ACTIONS: Record<Action, { run: (id: string) => Promise<void>; question: string; done: string }> = {
+  disable: {
+    run: disableUser,
+    question: 'Disable {email}? They are logged out of every app and cannot log in until enabled again.',
+    done: '{email} is disabled.',
+  },
+  enable: { run: enableUser, question: 'Enable {email}? They can log in again.', done: '{email} is enabled.' },
+  reset: {
+    run: resetTotp,
+    question: 'Turn off 2-step verification for {email}? Only do this after checking who is asking (lost phone).',
+    done: '2-step verification is off for {email}. They can turn it on again from their account page.',
+  },
+}
+
+/** Accounts: search, page through, disable / enable, reset 2-step verification, and delete (FR-09). */
+export default function Users({ me }: { me: UserView }) {
+  const { params, page, update, goToPage } = useListParams()
+  const search = params.get('search') ?? ''
+
+  const [message, setMessage] = useState<AlertMessage | null>(null)
+  const [busyId, setBusyId] = useState<string | null>(null)
+  const [deleting, setDeleting] = useState<UserView | null>(null)
+  const [reloads, setReloads] = useState(0)
+  const { result, loading } = useLatest(
+    JSON.stringify([search, page, reloads]),
+    (signal) => searchUsers(search, page, signal),
+    (error) => setMessage({ tone: 'error', text: messageOf(error) }),
+  )
+
+  async function act(user: UserView, action: Action) {
+    const { run, question, done } = ACTIONS[action]
+    if (!window.confirm(question.replace('{email}', user.email))) {
+      return
+    }
+    setBusyId(user.id)
+    setMessage(null)
+    try {
+      await run(user.id)
+      setMessage({ tone: 'success', text: done.replace('{email}', user.email) })
+      setReloads((count) => count + 1)
+    } catch (error) {
+      setMessage({ tone: 'error', text: messageOf(error) })
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  function deleted(user: UserView, outcome: 'deleted' | 'gone') {
+    setDeleting(null)
+    setMessage({
+      tone: 'success',
+      text: outcome === 'deleted' ? `${user.email} was deleted.` : `${user.email} was already deleted.`,
+    })
+    setReloads((count) => count + 1)
+  }
+
+  return (
+    <section>
+      <header className="page-header">
+        <h1>Users</h1>
+        <p className="muted">People who can log in to AgentPass.</p>
+      </header>
+
+      <div className="toolbar">
+        <EmailSearch label="Search by email" value={search} onSearch={(email) => update({ search: email })} />
+        {result && (
+          <span className="muted" aria-live="polite">
+            {result.total === 1 ? '1 account' : `${result.total} accounts`}
+          </span>
+        )}
+      </div>
+
+      {message && <Alert tone={message.tone}>{message.text}</Alert>}
+
+      <div className="table-wrap" aria-busy={loading}>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Email</th>
+              <th scope="col">Verified</th>
+              <th scope="col">Created</th>
+              <th scope="col">Admin</th>
+              <th scope="col">2-step</th>
+              <th scope="col">Passkeys</th>
+              <th scope="col">Status</th>
+              <th scope="col">
+                <span className="visually-hidden">Actions</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {result?.items.map((user) => (
+              <UserRow
+                key={user.id}
+                user={user}
+                isMe={user.id === me.id}
+                busy={busyId !== null}
+                onAction={(action) => void act(user, action)}
+                onDelete={() => {
+                  setMessage(null)
+                  setDeleting(user)
+                }}
+              />
+            ))}
+            {result && result.items.length === 0 && (
+              <tr>
+                <td colSpan={8} className="muted">
+                  {search ? 'No account matches this search.' : 'No accounts yet.'}
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {result && <Pager page={page} pageSize={PAGE_SIZE} total={result.total} onPage={goToPage} />}
+
+      {deleting && (
+        <ConfirmDeleteDialog
+          title={`Delete ${deleting.email}?`}
+          confirmText={deleting.email}
+          buttonLabel="Delete account"
+          onConfirm={() => deleteUser(deleting.id)}
+          onClose={() => setDeleting(null)}
+          onDeleted={(outcome) => deleted(deleting, outcome)}
+        >
+          <p>
+            The account, its passkeys and everything it allowed apps and agents to do are removed for good. The audit
+            log keeps what the account did. To only stop someone logging in, use Disable instead.
+          </p>
+        </ConfirmDeleteDialog>
+      )}
+    </section>
+  )
+}
+
+interface UserRowProps {
+  user: UserView
+  isMe: boolean
+  busy: boolean
+  onAction: (action: Action) => void
+  onDelete: () => void
+}
+
+function UserRow({ user, isMe, busy, onAction, onDelete }: UserRowProps) {
+  return (
+    <tr>
+      <th scope="row" className="email">
+        {user.email}
+      </th>
+      <td>{user.emailVerified ? 'Yes' : 'No'}</td>
+      <td>
+        <time dateTime={user.createdAt}>{new Date(user.createdAt).toLocaleDateString()}</time>
+      </td>
+      <td>{user.admin ? 'Admin' : ''}</td>
+      <td>{user.totpEnabled ? 'On' : 'Off'}</td>
+      <td>{user.passkeyCount}</td>
+      <td>
+        <span className={`badge ${user.disabled ? 'off' : 'on'}`}>{user.disabled ? 'Disabled' : 'Active'}</span>
+      </td>
+      <td className="row-actions">
+        {isMe ? (
+          <span className="muted">You</span>
+        ) : (
+          <>
+            {user.disabled ? (
+              <button type="button" className="button" disabled={busy}
+                aria-label={`Enable ${user.email}`} onClick={() => onAction('enable')}>
+                Enable
+              </button>
+            ) : (
+              <button type="button" className="button danger" disabled={busy}
+                aria-label={`Disable ${user.email}`} onClick={() => onAction('disable')}>
+                Disable
+              </button>
+            )}
+            {user.totpEnabled && (
+              <button type="button" className="button" disabled={busy}
+                aria-label={`Reset 2-step for ${user.email}`} onClick={() => onAction('reset')}>
+                Reset 2-step
+              </button>
+            )}
+            <button type="button" className="button danger" disabled={busy}
+              aria-label={`Delete ${user.email}`} onClick={onDelete}>
+              Delete
+            </button>
+          </>
+        )}
+      </td>
+    </tr>
+  )
+}

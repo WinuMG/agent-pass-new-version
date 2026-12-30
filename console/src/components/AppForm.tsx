@@ -1,0 +1,266 @@
+import { useState, type FormEvent, type ReactNode } from 'react'
+import type { AppType, ClientView, NewApp, Options } from '../api/clients.ts'
+import { redirectLines } from '../lib/forms.ts'
+import { useFieldErrors } from '../lib/useFieldErrors.tsx'
+import { Alert } from './Alert.tsx'
+
+// The server's limits (lk.agentpass.admin.ClientRules). The server is still the only judge.
+const MAX_ID = 100
+const MAX_NAME = 200
+const MAX_URIS_TEXT = 10 * 2048
+const CLIENT_CREDENTIALS = 'client_credentials'
+
+/** The fields, in the order they appear: the first one with an error gets the focus. */
+const FIELDS = ['id', 'name', 'type', 'redirectUris', 'allowedScopes', 'grantTypes', 'requirePkce'] as const
+type Field = (typeof FIELDS)[number]
+
+interface AppFormProps {
+  mode: 'create' | 'edit'
+  /** The app being edited. */
+  initial?: ClientView
+  options: Options
+  submitLabel: string
+  /** Throws an ApiError when the server refuses; the form shows it next to the right field. */
+  onSubmit: (app: NewApp) => Promise<void>
+}
+
+/** The app form for both "New app" and "Edit app". */
+export function AppForm({ mode, initial, options, submitLabel, onSubmit }: AppFormProps) {
+  const { ids, errors, formError, busy, save, target, describedBy, errorFor } = useFieldErrors<Field>(FIELDS)
+  const [id, setId] = useState(initial?.id ?? '')
+  const [name, setName] = useState(initial?.name ?? '')
+  const [type, setType] = useState<AppType>(initial?.type ?? 'confidential')
+  const [uris, setUris] = useState(initial?.redirectUris.join('\n') ?? '')
+  const [scopes, setScopes] = useState<string[]>(initial?.allowedScopes ?? [])
+  const [grants, setGrants] = useState<string[]>(initial?.grantTypes ?? ['authorization_code'])
+  const [requirePkce, setRequirePkce] = useState(initial?.requirePkce ?? true)
+  // A self-registered app (POST /register) always needs PKCE, whatever its type.
+  const selfRegistered = initial?.dynamic ?? false
+
+  const isPublic = type === 'public'
+
+  function chooseType(next: AppType) {
+    setType(next)
+    if (next === 'public') {
+      // A public app cannot keep a secret: PKCE is all it has, and it cannot act as a program.
+      setRequirePkce(true)
+      setGrants((current) => current.filter((grant) => grant !== CLIENT_CREDENTIALS))
+    }
+  }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    const { values, lines } = redirectLines(uris)
+    const app: NewApp = {
+      id: mode === 'create' ? id.trim() || generatedId(name) : (initial?.id ?? ''),
+      type,
+      name: name.trim(),
+      redirectUris: values,
+      // In the server's order, whatever order they were ticked in.
+      allowedScopes: options.scopes.map((scope) => scope.name).filter((scope) => scopes.includes(scope)),
+      grantTypes: options.grantTypes.filter((grant) => grants.includes(grant)),
+      requirePkce: isPublic || selfRegistered || requirePkce,
+    }
+    await save(() => onSubmit(app), { redirectUris: lines }, { client_exists: 'id' })
+  }
+
+
+  return (
+    <form className="app-form" onSubmit={(event) => void submit(event)} noValidate>
+      {formError && <Alert tone="error">{formError}</Alert>}
+
+      {mode === 'create' ? (
+        <Labelled id={`${ids}-id`} label="Client id (optional)">
+          <input
+            id={`${ids}-id`}
+            ref={target('id')}
+            value={id}
+            onChange={(event) => setId(event.target.value)}
+            maxLength={MAX_ID}
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={errors.id ? true : undefined}
+            aria-describedby={describedBy('id', true)}
+          />
+          <p className="hint" id={`${ids}-id-hint`}>
+            3 to 100 characters: a–z, 0–9 and “-”, not starting with “-”. Leave it empty to make one from the name.
+            It cannot be changed later.
+          </p>
+          {errorFor('id')}
+        </Labelled>
+      ) : (
+        <dl className="facts">
+          <dt>Client id</dt>
+          <dd>
+            <code>{initial?.id}</code>
+          </dd>
+          <dt>Type</dt>
+          <dd>
+            {type} <span className="muted">(the id and type of an app cannot change; create a new app instead)</span>
+          </dd>
+        </dl>
+      )}
+
+      <Labelled id={`${ids}-name`} label="Name">
+        <input
+          id={`${ids}-name`}
+          ref={target('name')}
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          maxLength={MAX_NAME}
+          autoComplete="off"
+          required
+          aria-invalid={errors.name ? true : undefined}
+          aria-describedby={describedBy('name', true)}
+        />
+        <p className="hint" id={`${ids}-name-hint`}>
+          Users see this name on the consent page.
+        </p>
+        {errorFor('name')}
+      </Labelled>
+
+      {mode === 'create' && (
+        <fieldset aria-describedby={describedBy('type')}>
+          <legend>Type</legend>
+          <label className="check">
+            <input
+              type="radio"
+              name="type"
+              ref={target('type')}
+              checked={type === 'confidential'}
+              onChange={() => chooseType('confidential')}
+            />
+            <span>
+              Confidential <span className="muted">— runs on a server and keeps a secret</span>
+            </span>
+          </label>
+          <label className="check">
+            <input type="radio" name="type" checked={isPublic} onChange={() => chooseType('public')} />
+            <span>
+              Public <span className="muted">— runs in a browser or on a phone; no secret, PKCE only</span>
+            </span>
+          </label>
+          {errorFor('type')}
+        </fieldset>
+      )}
+
+      <Labelled id={`${ids}-uris`} label="Redirect URIs">
+        <textarea
+          id={`${ids}-uris`}
+          ref={target('redirectUris')}
+          value={uris}
+          onChange={(event) => setUris(event.target.value)}
+          rows={4}
+          maxLength={MAX_URIS_TEXT}
+          spellCheck={false}
+          autoComplete="off"
+          aria-invalid={errors.redirectUris ? true : undefined}
+          aria-describedby={describedBy('redirectUris', true)}
+        />
+        <p className="hint" id={`${ids}-redirectUris-hint`}>
+          One per line, up to 10. Exact URLs on https (plain http only for localhost), no wildcards or #fragments.
+          Needed for the authorization code flow.
+        </p>
+        {errorFor('redirectUris')}
+      </Labelled>
+
+      <fieldset aria-describedby={describedBy('allowedScopes')}>
+        <legend>Allowed scopes</legend>
+        {options.scopes.map((scope, index) => (
+          <label className="check" key={scope.name}>
+            <input
+              type="checkbox"
+              ref={index === 0 ? target('allowedScopes') : undefined}
+              checked={scopes.includes(scope.name)}
+              onChange={(event) => setScopes(toggle(scopes, scope.name, event.target.checked))}
+            />
+            <span>
+              <code>{scope.name}</code> <span className="muted">— {scope.description}</span>
+              {scope.userOnly && <span className="muted"> (people only)</span>}
+            </span>
+          </label>
+        ))}
+        {errorFor('allowedScopes')}
+      </fieldset>
+
+      <fieldset aria-describedby={describedBy('grantTypes')}>
+        <legend>Grant types</legend>
+        {options.grantTypes.map((grant, index) => {
+          const unavailable = isPublic && grant === CLIENT_CREDENTIALS
+          return (
+            <label className={`check${unavailable ? ' disabled' : ''}`} key={grant}>
+              <input
+                type="checkbox"
+                ref={index === 0 ? target('grantTypes') : undefined}
+                checked={grants.includes(grant)}
+                disabled={unavailable}
+                onChange={(event) => setGrants(toggle(grants, grant, event.target.checked))}
+              />
+              <span>
+                <code>{grant}</code>
+                {unavailable && <span className="muted"> — only for confidential apps</span>}
+              </span>
+            </label>
+          )
+        })}
+        {errorFor('grantTypes')}
+      </fieldset>
+
+      <fieldset aria-describedby={describedBy('requirePkce')}>
+        <legend>Security</legend>
+        <label className={`check${isPublic || selfRegistered ? ' disabled' : ''}`}>
+          <input
+            type="checkbox"
+            ref={target('requirePkce')}
+            checked={isPublic || selfRegistered || requirePkce}
+            disabled={isPublic || selfRegistered}
+            onChange={(event) => setRequirePkce(event.target.checked)}
+          />
+          <span>
+            Require PKCE
+            {isPublic && <span className="muted"> — always on for public apps</span>}
+            {!isPublic && selfRegistered && <span className="muted"> — always on for self-registered apps</span>}
+          </span>
+        </label>
+        {!isPublic && !requirePkce && (
+          <p className="warning">
+            Only for confidential apps that send an OpenID nonce (for example the conformance suite).
+          </p>
+        )}
+        {errorFor('requirePkce')}
+      </fieldset>
+
+      <div className="actions">
+        <button type="submit" className="button primary" disabled={busy}>
+          {busy ? 'Saving…' : submitLabel}
+        </button>
+      </div>
+    </form>
+  )
+}
+
+function Labelled({ id, label, children }: { id: string; label: string; children: ReactNode }) {
+  return (
+    <div className="field">
+      <label htmlFor={id}>{label}</label>
+      {children}
+    </div>
+  )
+}
+
+function toggle(values: string[], value: string, on: boolean): string[] {
+  return on ? [...values.filter((item) => item !== value), value] : values.filter((item) => item !== value)
+}
+
+/** A client id from the name, with a random ending so two apps called the same never clash. */
+function generatedId(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80)
+  const random = Array.from(crypto.getRandomValues(new Uint8Array(3)), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('')
+  return `${slug || 'app'}-${random}`
+}

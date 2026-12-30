@@ -1,0 +1,180 @@
+spring:
+  application:
+    name: agentpass
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/agentpass}
+    username: ${DB_USERNAME:agentpass}
+    password: ${DB_PASSWORD:agentpass}
+    hikari:
+      # Wait at most this long for a free connection, then fail the request (an error answer, never a hang). The
+      # default, 30 s, kept every request of a stalled database waiting half a minute.
+      connection-timeout: 3000 # milliseconds
+      validation-timeout: 2000 # milliseconds
+      # Measured with tests/k6/token.js at 3,000 requests/s (docs/review/system-hardening/03): 10 connections queued
+      # requests for seconds, 20 gave p99 ~0.12 s with no errors, 30 was slower again (the database itself became the
+      # limit). Two server copies use 40 of PostgreSQL's default 100 connections.
+      maximum-pool-size: ${DB_POOL_SIZE:20}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate # Flyway owns the schema
+  flyway:
+    locations: classpath:db/migration
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      # Redis holds sessions and one-time codes: give it a password and TLS wherever others can reach it. Empty and
+      # false suit only a Redis on this computer.
+      username: ${REDIS_USERNAME:}
+      password: ${REDIS_PASSWORD:}
+      ssl:
+        enabled: ${REDIS_SSL:false}
+      # Every Redis check fails closed (an error answer) when Redis does not answer; these make it fail fast. The
+      # client's default command timeout is 60 s, which held requests (and their threads) for a minute.
+      timeout: 2s
+      connect-timeout: 1s
+  # Browser sessions live in Redis (config.SessionConfig), so any server copy can answer any request. A session ends
+  # after 30 minutes without a request, as before. Only changed attributes are written back, at the end of a request.
+  session:
+    timeout: 30m
+    data:
+      redis:
+        namespace: agentpass:session
+        repository-type: default
+        flush-mode: on-save
+        save-mode: on-set-attribute
+  mvc:
+    problemdetails:
+      enabled: true # framework errors (bad JSON, 404...) answer in RFC 9457 format like our own API errors
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
+
+server:
+  port: ${PORT:8080}
+  # On SIGTERM (a rolling update, kubectl delete pod), stop taking new requests and finish the ones in flight before
+  # the JVM exits (spring.lifecycle.timeout-per-shutdown-phase bounds the wait; Helm's grace period is longer).
+  shutdown: graceful
+  # Who is calling, behind a reverse proxy (nginx, Kubernetes ingress). Tomcat's RemoteIpValve believes
+  # X-Forwarded-For / X-Forwarded-Proto ONLY from the proxies listed in AGENTPASS_TRUSTED_PROXIES (comma-separated
+  # addresses or CIDR ranges, e.g. "10.0.0.5, 10.1.0.0/16"), and then takes the right-most address that is not one of
+  # them. Empty (the default) trusts nobody: the connection's own address is the client. Never leave it to Spring
+  # Boot's default list, which trusts every private address, so anything inside the cluster could pick its own
+  # address and walk past the per-IP limits or write a false one into the audit log.
+  forward-headers-strategy: native
+  tomcat:
+    # Connections allowed to wait while Tomcat is busy accepting others (default 100). In the load test (Day 53) a
+    # burst of new connections overflowed 100 and Windows refused about 5,000 of them outright; 1000 absorbs bursts.
+    accept-count: 1000
+    remoteip:
+      internal-proxies: ${AGENTPASS_TRUSTED_PROXIES:}
+      remote-ip-header: X-Forwarded-For
+      protocol-header: X-Forwarded-Proto
+  error:
+    include-message: never
+    include-stacktrace: never
+  servlet:
+    session:
+      cookie:
+        # Not the default JSESSIONID: cookies ignore the port, so another Spring app on localhost would overwrite it.
+        name: AGENTPASS_SESSION
+        http-only: true
+        secure: ${COOKIE_SECURE:false} # set true behind HTTPS
+        same-site: lax
+
+management:
+  # Health and metrics live on their own port, never published to the internet (Kubernetes probes and Prometheus
+  # reach it inside the cluster). Prometheus reads /actuator/prometheus there without logging in; the public port
+  # does not serve actuator at all. config.SecurityConfig unlocks the metrics only when this port is separate.
+  server:
+    port: ${MANAGEMENT_PORT:9091}
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  observations:
+    key-values:
+      application: agentpass
+  metrics:
+    distribution:
+      # Buckets for p99 per endpoint in Grafana (histogram_quantile). Bounded to 1 ms .. 2 s so the bucket count
+      # stays small.
+      percentiles-histogram:
+        http.server.requests: true
+      minimum-expected-value:
+        http.server.requests: 1ms
+      maximum-expected-value:
+        http.server.requests: 2s
+
+agentpass:
+  issuer: ${AGENTPASS_ISSUER:http://localhost:8080}
+  # The admin console (console/). An admin whose login started there is sent back after login; the Account page links
+  # to it for admins. https, or plain http on localhost only.
+  console:
+    url: ${AGENTPASS_CONSOLE_URL:http://localhost:5173}
+  access-token-ttl: 15m
+  id-token-ttl: 15m
+  # Tokens an agent gets for the user (Token Exchange) are shorter than the user's own (security rules, Section 12.1):
+  # a leaked agent token is useful for minutes only. The agent simply asks again; MediBot renews a minute early.
+  delegated-token-ttl: 5m
+  refresh-token-ttl: 30d
+  authorization-code-ttl: 60s
+  ciba-request-ttl: 2m
+  # Signing key rotation (FR-17): publish a next key, start signing with it later, delete the old one once every token
+  # it signed has expired. Admins can do each step by hand: /admin/api/keys (see README, "Signing key rotation").
+  keys:
+    rotation-cron: ${AGENTPASS_KEY_ROTATION_CRON:0 15 3 * * *} # daily job, server time; "-" turns it off
+    rotation-period: 30d      # a key signs this long before the job publishes a next key
+    next-key-min-age: 1d      # a next key is published this long before the job promotes it
+    min-publish-time: 10m     # an admin may promote earlier only with force=true (must exceed the 5-min JWKS cache)
+    retired-key-margin: 1h    # a retired key stays published for the longest token lifetime plus this
+  # The APIs AgentPass issues tokens for (RFC 8707 "resource"): a token's aud is one of these names, and it holds only
+  # the scopes listed for it. Every API must refuse tokens whose aud is not its own name.
+  resources:
+    - uri: https://mcp.medibot.local
+      name: MediBot tools
+      scopes: [doctors:read, appointments:book, medicine:order, payments:write, records:read]
+      # Optional: the client this API logs in with. Then only it can use up a payment token; another trusted API gets
+      # "inactive" and the token stays unused. Set it as soon as introspection-clients lists more than one API.
+      client-id: ${AGENTPASS_MCP_CLIENT_ID:}
+  ciba:
+    # Optional phone push for new approval requests (ntfy). Empty = off. The topic is a secret: anyone who knows it
+    # can read the pushes, which therefore never carry the request's details.
+    ntfy-topic: ${AGENTPASS_CIBA_NTFY_TOPIC:}
+    ntfy-url: ${AGENTPASS_CIBA_NTFY_URL:https://ntfy.sh}
+  # Base64 of 32 random bytes (openssl rand -base64 32). No default on purpose: never commit a real key.
+  master-key: ${AGENTPASS_MASTER_KEY}
+  # Client ids of the trusted APIs (comma-separated): they may call /introspect, whose answer says who a token belongs
+  # to, and report tool calls (allowed and blocked) to /audit/events.
+  introspection-clients: ${AGENTPASS_INTROSPECTION_CLIENTS:medibot-mcp}
+  # New accounts one address may try to create per hour. Raise it where many people share one address (a clinic).
+  signups-per-ip-per-hour: ${AGENTPASS_SIGNUPS_PER_IP_PER_HOUR:20}
+  login-rate-limit:
+    max-failures-per-email: 5
+    max-failures-per-ip: 20
+    window: 15m
+  webauthn:
+    rp-id: ${AGENTPASS_WEBAUTHN_RP_ID:localhost}
+    rp-name: AgentPass
+    # Exact origins of the pages. :5174 is the Vite dev server: there the browser's origin is :5174 even though /api
+    # is proxied, and WebAuthn checks the origin inside the data the device signs.
+    origins: ${AGENTPASS_WEBAUTHN_ORIGINS:http://localhost:8080,http://localhost:5174}
+    reauth-window: 10m
+    max-passkeys-per-user: 10
+    ceremony-timeout: 5m
+
+logging:
+  level:
+    lk.agentpass: INFO
+  pattern:
+    # With the OpenTelemetry agent (README, "Monitoring"), each line names its trace: search it in Grafana → Tempo.
+    # Without the agent there is no trace id, and nothing is printed.
+    # request= is the X-Correlation-Id of the answer and audit_events.correlation_id (web.CorrelationId).
+    correlation: "%replace(request=%X{request_id} ){'^request= $', ''}%replace(trace=%X{trace_id} ){'^trace= $', ''}"

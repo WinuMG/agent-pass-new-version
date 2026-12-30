@@ -1,0 +1,43 @@
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+*.iml
+.vscode/*
+!.vscode/extensions.json
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Java
+server/target/
+
+# Node
+node_modules/
+console/dist/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Written by scripts/seed_demo.py: demo passwords, the admin's 2-step secret, MediBot's client secret
+scripts/.demo-seed.json
+scripts/demo-env.ps1
+
+# Pictures of every page, made by tests/browser
+tests/browser/screenshots/
+
+# Load test output
+tests/k6/*.json
+tests/k6/results/
+
+# Raw conformance exports: they contain client secrets, tokens and codes. Only results.md is committed.
+tests/conformance/*/raw/
+
+# Downloaded tools, e.g. the OpenTelemetry Java agent (scripts/get-otel-agent.ps1)
+tools/
