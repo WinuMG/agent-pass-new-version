@@ -1,6 +1,6 @@
 # AgentPass
 
-[![CI](https://github.com/WinuMG/AgentPass/actions/workflows/ci.yml/badge.svg)](https://github.com/WinuMG/AgentPass/actions/workflows/ci.yml)
+[![CI](https://github.com/WinuMG/agent-pass-new-version/actions/workflows/ci.yml/badge.svg)](https://github.com/WinuMG/agent-pass-new-version/actions/workflows/ci.yml)
 [![Coverage](https://img.shields.io/badge/coverage-94%25-brightgreen)](docs/final-audit/09-testing-results.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
@@ -46,7 +46,7 @@ More detail: [architecture](docs/architecture.md).
 You need [Docker](https://docs.docker.com/get-docker/) and git.
 
 ```bash
-git clone https://github.com/WinuMG/AgentPass.git && cd AgentPass
+git clone https://github.com/WinuMG/agent-pass-new-version.git && cd agent-pass-new-version
 cp deploy/.env.example deploy/.env      # then put a master key in it, made with: openssl rand -base64 32
 docker compose -f deploy/docker-compose.yml --profile app up -d --build --wait
 ```
